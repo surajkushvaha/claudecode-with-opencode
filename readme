@@ -1,0 +1,11 @@
+﻿this is the proxy to run claude code with opencode api without issue 
+
+set this in ~/.claude/settings.json and replace the placeholder below with your own Anthropic API key.
+
+"env": {
+    "ANTHROPIC_BASE_URL": "http://localhost:38765",
+    "ANTHROPIC_API_KEY": "<set-your-anthropic-api-key>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-v4-pro",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen3.8-max",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-flash"
+  }
