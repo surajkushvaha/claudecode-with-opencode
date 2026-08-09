@@ -18,7 +18,7 @@ logger = logging.getLogger("claude_proxy")
 
 app = FastAPI()
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent;
 DEFAULT_CONFIG = ROOT / "config.yml"
 
 UPSTREAM_USER_AGENT = os.getenv(
@@ -159,6 +159,7 @@ def anthropic_req_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
                         r_text = "".join(b.get("text", "") for b in r_content if isinstance(b, dict))
                     else:
                         r_text = str(r_content)
+                    # record tool result; tool_call_id may be missing — we'll reconcile below
                     tool_results.append({
                         "role": "tool",
                         "tool_call_id": block.get("tool_use_id", ""),
@@ -172,8 +173,14 @@ def anthropic_req_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
             if combined_text or tool_calls:
                 messages.append(msg_obj)
 
-            for tr in tool_results:
-                messages.append(tr)
+            # Ensure any tool_result entries reference an actual tool_call id.
+            if tool_results:
+                tool_call_ids = [tc.get("id") for tc in tool_calls] if tool_calls else []
+                for tr in tool_results:
+                    if not tr.get("tool_call_id") and tool_call_ids:
+                        tr["tool_call_id"] = tool_call_ids.pop(0)
+                for tr in tool_results:
+                    messages.append(tr)
 
     openai_req["messages"] = messages
     if "system" in openai_req:
