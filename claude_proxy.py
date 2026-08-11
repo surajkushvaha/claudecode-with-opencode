@@ -135,6 +135,7 @@ def anthropic_req_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
             messages.append({"role": role, "content": content})
         elif isinstance(content, list):
             text_parts = []
+            thinking_parts = []
             tool_calls = []
             tool_results = []
 
@@ -144,6 +145,8 @@ def anthropic_req_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
                 b_type = block.get("type")
                 if b_type == "text":
                     text_parts.append(block.get("text", ""))
+                elif b_type == "thinking":
+                    thinking_parts.append(block.get("thinking", ""))
                 elif b_type == "tool_use":
                     tool_calls.append({
                         "id": block.get("id", "call_0"),
@@ -168,23 +171,42 @@ def anthropic_req_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
 
             combined_text = "\n".join(text_parts)
             msg_obj: Dict[str, Any] = {"role": role, "content": combined_text}
+            
+            if thinking_parts:
+                msg_obj["reasoning_content"] = "\n".join(thinking_parts)
+                
             if tool_calls:
                 msg_obj["tool_calls"] = tool_calls
-            if combined_text or tool_calls:
-                messages.append(msg_obj)
-
-            # Ensure any tool_result entries reference an actual tool_call id.
-            if tool_results:
-                tool_call_ids = [tc.get("id") for tc in tool_calls] if tool_calls else []
+                
+            # For OpenAI, tool messages must immediately follow the assistant message with tool_calls.
+            # Anthropic bundles tool_results and user text in the same user message.
+            if role == "user":
                 for tr in tool_results:
-                    if not tr.get("tool_call_id") and tool_call_ids:
-                        tr["tool_call_id"] = tool_call_ids.pop(0)
+                    messages.append(tr)
+                if combined_text:
+                    messages.append(msg_obj)
+            else:
+                if combined_text or tool_calls or thinking_parts:
+                    messages.append(msg_obj)
                 for tr in tool_results:
                     messages.append(tr)
 
     openai_req["messages"] = messages
     if "system" in openai_req:
         del openai_req["system"]
+
+    if "tool_choice" in openai_req and isinstance(openai_req["tool_choice"], dict):
+        tc = openai_req["tool_choice"]
+        tc_type = tc.get("type")
+        if tc_type == "auto":
+            openai_req["tool_choice"] = "auto"
+        elif tc_type == "any":
+            openai_req["tool_choice"] = "required"
+        elif tc_type == "tool":
+            openai_req["tool_choice"] = {
+                "type": "function",
+                "function": {"name": tc.get("name", "")}
+            }
 
     return openai_req
 
