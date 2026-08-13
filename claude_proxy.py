@@ -344,6 +344,18 @@ def anthropic_sse_stream(anthropic_msg: Dict[str, Any]):
     yield f"event: message_stop\ndata: {json.dumps(msg_stop)}\n\n"
 
 
+def _ensure_object_schema(schema: Any) -> Dict[str, Any]:
+    # OpenAI chat/completions requires parameters to be a JSON schema with
+    # top-level "type": "object". Anthropic server tools (e.g. web_search)
+    # may ship input_schema without a "type", or an empty {}.
+    if not isinstance(schema, dict):
+        schema = {}
+    if schema.get("type") != "object":
+        schema = {k: v for k, v in schema.items() if k != "type"}
+        schema["type"] = "object"
+    return schema
+
+
 def normalize_tools(tools: Any, is_chat_completions: bool) -> Any:
     if not isinstance(tools, list):
         return tools
@@ -360,7 +372,7 @@ def normalize_tools(tools: Any, is_chat_completions: bool) -> Any:
                     "function": {
                         "name": tool["function"].get("name", ""),
                         "description": tool["function"].get("description", ""),
-                        "parameters": tool["function"].get("parameters", {}),
+                        "parameters": _ensure_object_schema(tool["function"].get("parameters", {})),
                     },
                 })
             else:
@@ -369,7 +381,7 @@ def normalize_tools(tools: Any, is_chat_completions: bool) -> Any:
                     "function": {
                         "name": tool.get("name", ""),
                         "description": tool.get("description", ""),
-                        "parameters": tool.get("input_schema") or tool.get("parameters", {}),
+                        "parameters": _ensure_object_schema(tool.get("input_schema") or tool.get("parameters", {})),
                     },
                 })
         else:
