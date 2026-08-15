@@ -14,6 +14,12 @@ import yaml
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+try:
+    import tiktoken
+    _CL100K_ENC = tiktoken.get_encoding("cl100k_base")
+except Exception:
+    _CL100K_ENC = None
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config.yml"
 LOG_FILE = ROOT / "proxy_test.log"
@@ -103,6 +109,11 @@ def target_url(request_path: str, model_params: Dict[str, Any]) -> str:
             return api_base
         return join_url(api_base, "/v1/responses")
 
+    if normalized_path.endswith("/messages/count_tokens") or normalized_path.endswith("/count_tokens"):
+        if api_base.endswith("/messages/count_tokens") or api_base.endswith("/v1/messages/count_tokens"):
+            return api_base
+        return join_url(api_base, "/v1/messages/count_tokens")
+
     if normalized_path.endswith("/messages"):
         if model_spec.startswith("anthropic/"):
             if api_base.endswith("/messages") or api_base.endswith("/v1/messages"):
@@ -188,6 +199,92 @@ def extract_tool_result_content(raw_content: Any) -> str:
     elif raw_content is None:
         return ""
     return str(raw_content)
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimates tokens for a string using tiktoken if available, else character heuristic."""
+    if not text:
+        return 0
+    if _CL100K_ENC is not None:
+        try:
+            return len(_CL100K_ENC.encode(text, disallowed_special=()))
+        except Exception:
+            pass
+    return max(1, len(text) // 4)
+
+
+def count_anthropic_tokens(req: Dict[str, Any]) -> int:
+    """Calculates/estimates input_tokens for Anthropic /v1/messages/count_tokens."""
+    total_tokens = 0
+
+    # System prompt
+    sys_val = req.get("system")
+    if sys_val:
+        if isinstance(sys_val, str):
+            total_tokens += estimate_tokens(sys_val) + 4
+        elif isinstance(sys_val, list):
+            for block in sys_val:
+                if isinstance(block, dict):
+                    total_tokens += estimate_tokens(block.get("text", "")) + 2
+                elif isinstance(block, str):
+                    total_tokens += estimate_tokens(block) + 2
+
+    # Messages
+    messages = req.get("messages", [])
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            total_tokens += 3  # Per message framing overhead
+            content = msg.get("content")
+            if isinstance(content, str):
+                total_tokens += estimate_tokens(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    b_type = block.get("type")
+                    if b_type == "text":
+                        total_tokens += estimate_tokens(block.get("text", "")) + 1
+                    elif b_type == "thinking":
+                        total_tokens += estimate_tokens(block.get("thinking", "")) + 2
+                    elif b_type == "tool_use":
+                        total_tokens += estimate_tokens(block.get("name", "")) + 4
+                        inp = block.get("input", {})
+                        if inp:
+                            total_tokens += estimate_tokens(json.dumps(inp))
+                    elif b_type == "tool_result":
+                        total_tokens += estimate_tokens(block.get("tool_use_id", "")) + 2
+                        raw_content = block.get("content")
+                        extracted = extract_tool_result_content(raw_content)
+                        total_tokens += estimate_tokens(extracted)
+                    elif b_type == "image":
+                        total_tokens += 1600
+                    else:
+                        total_tokens += estimate_tokens(str(block))
+
+    # Tools
+    tools = req.get("tools", [])
+    if isinstance(tools, list):
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            total_tokens += 10  # Schema formatting overhead
+            total_tokens += estimate_tokens(tool.get("name", ""))
+            total_tokens += estimate_tokens(tool.get("description", ""))
+            schema = tool.get("input_schema") or tool.get("parameters") or {}
+            if schema:
+                total_tokens += estimate_tokens(json.dumps(schema))
+
+    # Thinking configuration
+    thinking = req.get("thinking")
+    if isinstance(thinking, dict):
+        total_tokens += 5
+
+    # Base prompt overhead
+    total_tokens += 3
+
+    return max(1, total_tokens)
 
 
 def repair_openai_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -767,11 +864,24 @@ def models() -> JSONResponse:
     return JSONResponse(build_models_response())
 
 
-@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def proxy(full_path: str, request: Request) -> Response:
     request_path = normalize_path("/" + full_path)
 
-    if request_path in ["/v1", "/v1/"]:
+    if request.method == "HEAD":
+        return Response(status_code=200)
+
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=200,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
+                "Access-Control-Allow-Headers": "*",
+            },
+        )
+
+    if request_path in ["/v1", "/v1/", "/api/hello", "/health", "/ping", ""]:
         return JSONResponse({"status": "ok"})
 
     if request_path.endswith("/models"):
@@ -811,6 +921,12 @@ async def proxy(full_path: str, request: Request) -> Response:
             request_json = json.loads(body.decode("utf-8"))
         except json.JSONDecodeError:
             request_json = None
+
+    if request_path.endswith("/messages/count_tokens") or request_path.endswith("/count_tokens"):
+        tokens = count_anthropic_tokens(request_json or {})
+        model_req = (request_json or {}).get("model", "unknown")
+        logger.info("Count tokens request for model '%s': %d input_tokens", model_req, tokens)
+        return JSONResponse({"input_tokens": tokens})
 
     if not request_json or "model" not in request_json:
         raise HTTPException(status_code=400, detail="Missing required model field in request body.")
