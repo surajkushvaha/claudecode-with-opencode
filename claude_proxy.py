@@ -48,7 +48,7 @@ MAX_TEXT_CHARS = int(os.getenv("MAX_TEXT_CHARS", "30000"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "30000"))
 MAX_OLD_TOOL_RESULT_CHARS = int(os.getenv("MAX_OLD_TOOL_RESULT_CHARS", "4000"))
 MAX_SYSTEM_PROMPT_CHARS = int(os.getenv("MAX_SYSTEM_PROMPT_CHARS", "30000"))
-MAX_TOTAL_PAYLOAD_CHARS = int(os.getenv("MAX_TOTAL_PAYLOAD_CHARS", "120000"))
+MAX_TOTAL_PAYLOAD_CHARS = int(os.getenv("MAX_TOTAL_PAYLOAD_CHARS", "250000"))
 
 
 def load_config(path: Path) -> Dict[str, Dict[str, Any]]:
@@ -190,8 +190,184 @@ def extract_tool_result_content(raw_content: Any) -> str:
     return str(raw_content)
 
 
+def repair_openai_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Guarantees OpenAI message list validity:
+    1. Every 'tool' message must follow an 'assistant' message declaring that tool_call_id.
+    2. Orphaned 'tool' messages are converted to 'user' messages.
+    3. Every tool_call in an assistant message must have a following tool response; missing ones receive synthetic responses.
+    4. Assistant messages with tool_calls have non-empty reasoning_content for thinking models.
+    5. First non-system message must be 'user'.
+    """
+    if not messages:
+        return messages
+
+    sys_msgs = [m for m in messages if m.get("role") == "system"]
+    non_sys = [m for m in messages if m.get("role") != "system"]
+
+    if not non_sys:
+        return sys_msgs
+
+    pending_tool_calls: Dict[str, bool] = {}
+    current_non_sys: List[Dict[str, Any]] = []
+
+    for msg in non_sys:
+        role = msg.get("role")
+
+        if role == "tool":
+            tool_call_id = msg.get("tool_call_id")
+            if tool_call_id and tool_call_id in pending_tool_calls:
+                current_non_sys.append(msg)
+                del pending_tool_calls[tool_call_id]
+            else:
+                # Orphaned tool message -> convert to user message
+                content = msg.get("content", "")
+                current_non_sys.append({
+                    "role": "user",
+                    "content": f"[Tool Output for {tool_call_id}]:\n{content}",
+                })
+        elif role == "assistant":
+            # If previous assistant had unanswered tool calls, synthesize replies before next assistant message
+            if pending_tool_calls:
+                for missing_id in list(pending_tool_calls.keys()):
+                    current_non_sys.append({
+                        "role": "tool",
+                        "tool_call_id": missing_id,
+                        "content": "[Result omitted]",
+                    })
+                pending_tool_calls.clear()
+
+            tool_calls = msg.get("tool_calls", [])
+            if tool_calls:
+                for tc in tool_calls:
+                    tc_id = tc.get("id")
+                    if tc_id:
+                        pending_tool_calls[tc_id] = True
+
+                if not msg.get("reasoning_content"):
+                    msg["reasoning_content"] = "Executing requested tool..."
+
+            current_non_sys.append(msg)
+        else:  # user
+            if pending_tool_calls:
+                for missing_id in list(pending_tool_calls.keys()):
+                    current_non_sys.append({
+                        "role": "tool",
+                        "tool_call_id": missing_id,
+                        "content": "[Result omitted]",
+                    })
+                pending_tool_calls.clear()
+
+            current_non_sys.append(msg)
+
+    # Remaining unanswered tool calls at the end
+    if pending_tool_calls:
+        for missing_id in list(pending_tool_calls.keys()):
+            current_non_sys.append({
+                "role": "tool",
+                "tool_call_id": missing_id,
+                "content": "[Result omitted]",
+            })
+        pending_tool_calls.clear()
+
+    # Ensure first non-system message is user
+    if current_non_sys and current_non_sys[0].get("role") != "user":
+        current_non_sys.insert(0, {"role": "user", "content": "Hello"})
+
+    return sys_msgs + current_non_sys
+
+
+def repair_anthropic_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Guarantees Anthropic message list validity:
+    1. Roles strictly alternate: user -> assistant -> user -> assistant...
+    2. First message is user.
+    3. tool_result blocks match tool_use in the immediately preceding assistant message; orphaned ones convert to text.
+    4. tool_use blocks in assistant messages are answered by tool_result in the following user message.
+    """
+    if not messages:
+        return messages
+
+    cleaned_messages = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content")
+        blocks = []
+        if isinstance(content, str):
+            blocks = [{"type": "text", "text": content}] if content else []
+        elif isinstance(content, list):
+            blocks = copy.deepcopy(content)
+        elif content is None:
+            blocks = []
+        cleaned_messages.append({"role": role, "content": blocks})
+
+    # Merge consecutive messages with the same role
+    merged = []
+    for msg in cleaned_messages:
+        if not merged:
+            merged.append(msg)
+            continue
+        prev = merged[-1]
+        if prev["role"] == msg["role"]:
+            prev["content"].extend(msg["content"])
+        else:
+            merged.append(msg)
+
+    if merged and merged[0]["role"] != "user":
+        merged.insert(0, {"role": "user", "content": [{"type": "text", "text": "Hello"}]})
+
+    repaired = []
+    for i, msg in enumerate(merged):
+        role = msg["role"]
+        blocks = msg["content"]
+
+        if role == "user":
+            prev_msg = repaired[-1] if repaired else None
+            prev_tool_ids = set()
+            if prev_msg and prev_msg["role"] == "assistant":
+                for b in prev_msg["content"]:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        prev_tool_ids.add(b.get("id"))
+
+            new_blocks = []
+            answered_ids = set()
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_result":
+                    tool_use_id = b.get("tool_use_id")
+                    if tool_use_id in prev_tool_ids:
+                        new_blocks.append(b)
+                        answered_ids.add(tool_use_id)
+                    else:
+                        r_text = extract_tool_result_content(b.get("content"))
+                        new_blocks.append({"type": "text", "text": f"[Tool Result for {tool_use_id}]:\n{r_text}"})
+                else:
+                    new_blocks.append(b)
+
+            if prev_tool_ids:
+                missing_ids = prev_tool_ids - answered_ids
+                for m_id in missing_ids:
+                    new_blocks.insert(0, {
+                        "type": "tool_result",
+                        "tool_use_id": m_id,
+                        "content": "[Result omitted]",
+                    })
+
+            if not new_blocks:
+                new_blocks.append({"type": "text", "text": "..."})
+            repaired.append({"role": "user", "content": new_blocks})
+
+        elif role == "assistant":
+            if not blocks:
+                blocks = [{"type": "text", "text": ""}]
+            repaired.append({"role": "assistant", "content": blocks})
+
+    return repaired
+
+
 def sanitize_anthropic_req(req: Dict[str, Any], aggressive_truncate: bool = False) -> Dict[str, Any]:
-    """Sanitizes Anthropic format requests by truncating oversized blocks and pruning old turns."""
+    """Sanitizes Anthropic format requests by truncating oversized blocks and repairing turn structure."""
     cleaned = copy.deepcopy(req)
     messages = cleaned.get("messages", [])
     if not messages:
@@ -222,18 +398,19 @@ def sanitize_anthropic_req(req: Dict[str, Any], aggressive_truncate: bool = Fals
                     truncated = truncate_text(raw_text, limit_tool, f"tool_result [{i}]")
                     block["content"] = truncated
 
-    # Check total size
+    # Check total size & prune history if needed
     total_size = sum(len(str(m.get("content", ""))) for m in cleaned["messages"])
     if total_size > MAX_TOTAL_PAYLOAD_CHARS or aggressive_truncate:
         if len(cleaned["messages"]) > 6:
             cleaned["messages"] = [cleaned["messages"][0]] + cleaned["messages"][-5:]
-            logger.info("Pruned Anthropic history to %d messages (new size: %d chars)", len(cleaned["messages"]), sum(len(str(m.get("content", ""))) for m in cleaned["messages"]))
+            logger.info("Pruned Anthropic history to %d messages", len(cleaned["messages"]))
 
+    cleaned["messages"] = repair_anthropic_messages(cleaned["messages"])
     return cleaned
 
 
 def anthropic_req_to_openai(req: Dict[str, Any], aggressive_truncate: bool = False) -> Dict[str, Any]:
-    """Converts Anthropic /v1/messages request to OpenAI /v1/chat/completions format with strict length safeguards."""
+    """Converts Anthropic /v1/messages request to OpenAI /v1/chat/completions format with length safeguards and strict message validation."""
     openai_req = copy.deepcopy(req)
     messages = []
 
@@ -279,17 +456,20 @@ def anthropic_req_to_openai(req: Dict[str, Any], aggressive_truncate: bool = Fal
                     raw_block_text = block.get("text", "")
                     text_parts.append(truncate_text(raw_block_text, limit_text, f"text block [{i}]"))
                 elif b_type == "thinking":
-                    # Only preserve thinking blocks for recent turns unless aggressive
                     if not aggressive_truncate and is_latest_turns:
                         raw_th = block.get("thinking", "")
                         thinking_parts.append(truncate_text(raw_th, 10000, "thinking block"))
                 elif b_type == "tool_use":
+                    inp = block.get("input", {})
+                    # For older turns, prevent enormous input arguments from blowing payload limits
+                    if not is_latest_turns and isinstance(inp, dict):
+                        inp = {k: (truncate_text(str(v), 2000, f"tool arg {k}") if len(str(v)) > 2000 else v) for k, v in inp.items()}
                     tool_calls.append({
                         "id": block.get("id", "call_0"),
                         "type": "function",
                         "function": {
                             "name": block.get("name", ""),
-                            "arguments": json.dumps(block.get("input", {})),
+                            "arguments": json.dumps(inp),
                         },
                     })
                 elif b_type == "tool_result":
@@ -305,8 +485,6 @@ def anthropic_req_to_openai(req: Dict[str, Any], aggressive_truncate: bool = Fal
             msg_obj: Dict[str, Any] = {"role": role, "content": combined_text or (None if tool_calls else "")}
 
             if role == "assistant":
-                # For models requiring reasoning_content in thinking mode (e.g. deepseek-v4-pro on OpenCode),
-                # reasoning_content MUST be present when tool_calls were made.
                 if tool_calls:
                     reasoning_str = "\n".join(thinking_parts)
                     msg_obj["reasoning_content"] = reasoning_str if reasoning_str.strip() else "Executing requested tool..."
@@ -321,7 +499,6 @@ def anthropic_req_to_openai(req: Dict[str, Any], aggressive_truncate: bool = Fal
                 for tr in tool_results:
                     messages.append(tr)
             else:
-                # user role: tool messages must come first for OpenAI ordering
                 for tr in tool_results:
                     messages.append(tr)
                 if combined_text:
@@ -334,18 +511,20 @@ def anthropic_req_to_openai(req: Dict[str, Any], aggressive_truncate: bool = Fal
         sys_msgs = [m for m in messages if m.get("role") == "system"]
         non_sys = [m for m in messages if m.get("role") != "system"]
 
-        # Keep system prompt, first message, and recent 5 messages
-        if len(non_sys) > 6:
-            non_sys = [non_sys[0]] + non_sys[-5:]
+        if len(non_sys) > 10:
+            # Keep first turn + last 8 messages
+            non_sys = [non_sys[0]] + non_sys[-8:]
 
-        # Truncate content in all retained non-system messages to 6000 chars
         for m in non_sys:
             c = m.get("content")
             if isinstance(c, str) and len(c) > 6000:
                 m["content"] = truncate_text(c, 6000, "compacted message")
 
         messages = sys_msgs + non_sys
-        logger.info("Compacted message count to %d messages (new total: %d chars)", len(messages), sum(len(str(m.get("content", ""))) for m in messages))
+
+    # Strictly repair and enforce OpenAI tool protocol
+    messages = repair_openai_messages(messages)
+    logger.info("Prepared %d OpenAI messages (total content: %d chars)", len(messages), sum(len(str(m.get("content", ""))) for m in messages))
 
     openai_req["messages"] = messages
     if "system" in openai_req:
@@ -576,6 +755,8 @@ def is_prompt_too_long_error(status_code: int, response_text: str) -> bool:
         "request entity too large",
         "payload too large",
         "too large",
+        "messages with role 'tool' must be a response",
+        "an assistant message with 'tool_calls' must be followed",
     ]
     return any(kw in lower_text for kw in keywords)
 
@@ -652,6 +833,12 @@ async def proxy(full_path: str, request: Request) -> Response:
     if not api_key:
         raise HTTPException(status_code=500, detail="No API key configured for model proxy.")
 
+    upstream_model = model_params.get("model", model_name)
+    if upstream_model.startswith("anthropic/"):
+        upstream_model = upstream_model[10:]
+    elif upstream_model.startswith("openai/"):
+        upstream_model = upstream_model[7:]
+
     is_client_anthropic = request_path.endswith("/messages")
     is_target_openai = target.endswith("/chat/completions")
     is_stream = bool(request_json.get("stream"))
@@ -665,12 +852,14 @@ async def proxy(full_path: str, request: Request) -> Response:
     if is_client_anthropic and is_target_openai:
         query_params.pop("stream", None)
         openai_req = anthropic_req_to_openai(request_json, aggressive_truncate=False)
+        openai_req["model"] = upstream_model
         if "tools" in request_json:
             openai_req["tools"] = normalize_tools(request_json["tools"], is_chat_completions=True)
         openai_req["stream"] = False
         modified_body = json.dumps(openai_req, separators=(",", ":")).encode("utf-8")
     else:
         sanitized_req = sanitize_anthropic_req(request_json, aggressive_truncate=False)
+        sanitized_req["model"] = upstream_model
         if "tools" in sanitized_req:
             sanitized_req["tools"] = normalize_tools(sanitized_req["tools"], is_chat_completions=is_target_openai)
         modified_body = json.dumps(sanitized_req, separators=(",", ":")).encode("utf-8")
@@ -693,16 +882,18 @@ async def proxy(full_path: str, request: Request) -> Response:
                 logger.warning(
                     "Upstream returned error (%d: %s). Retrying with aggressive context compaction...",
                     response.status_code,
-                    response.text[:200],
+                    response.text[:300],
                 )
                 if is_client_anthropic and is_target_openai:
                     retry_req = anthropic_req_to_openai(request_json, aggressive_truncate=True)
+                    retry_req["model"] = upstream_model
                     if "tools" in request_json:
                         retry_req["tools"] = normalize_tools(request_json["tools"], is_chat_completions=True)
                     retry_req["stream"] = False
                     retry_body = json.dumps(retry_req, separators=(",", ":")).encode("utf-8")
                 else:
                     retry_req = sanitize_anthropic_req(request_json, aggressive_truncate=True)
+                    retry_req["model"] = upstream_model
                     if "tools" in retry_req:
                         retry_req["tools"] = normalize_tools(retry_req["tools"], is_chat_completions=is_target_openai)
                     retry_body = json.dumps(retry_req, separators=(",", ":")).encode("utf-8")
@@ -720,13 +911,16 @@ async def proxy(full_path: str, request: Request) -> Response:
                     logger.info("Aggressive compaction retry SUCCEEDED with status 200!")
                     response = retry_response
                 else:
-                    logger.warning("Compaction retry returned status %d: %s", retry_response.status_code, retry_response.text[:200])
+                    logger.warning("Compaction retry returned status %d: %s", retry_response.status_code, retry_response.text[:300])
 
     except Exception as e:
         logger.exception("Proxy request failed with exception")
         raise HTTPException(status_code=502, detail=str(e))
 
-    logger.info("<-- Response status: %s (bytes: %d)", response.status_code, len(response.content))
+    if response.status_code != 200:
+        logger.error("<-- Upstream error response (%s): %s", response.status_code, response.text[:1000])
+    else:
+        logger.info("<-- Response status: %s (bytes: %d)", response.status_code, len(response.content))
 
     if response.status_code == 200 and is_client_anthropic and is_target_openai:
         try:
