@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import copy
 import json
 import logging
@@ -835,7 +836,7 @@ def is_prompt_too_long_error(status_code: int, response_text: str) -> bool:
     """Detects if upstream error is caused by prompt length, entity size, or context limits."""
     if status_code in (413,):
         return True
-    if status_code not in (400, 500):
+    if status_code not in (400, 500, 502, 503, 504):
         return False
     lower_text = response_text.lower()
     keywords = [
@@ -854,6 +855,8 @@ def is_prompt_too_long_error(status_code: int, response_text: str) -> bool:
         "too large",
         "messages with role 'tool' must be a response",
         "an assistant message with 'tool_calls' must be followed",
+        "internal server error",
+        "service unavailable",
     ]
     return any(kw in lower_text for kw in keywords)
 
@@ -982,56 +985,76 @@ async def proxy(full_path: str, request: Request) -> Response:
 
     logger.info("Forwarding to target: %s (payload bytes: %d)", target, len(modified_body))
 
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.request(
-                request.method,
-                target,
-                params=query_params,
-                content=modified_body,
-                headers=headers,
-                timeout=600.0,
-            )
+    max_attempts = 3
+    response = None
+    curr_body = modified_body
 
-            # Auto-retry if upstream returns prompt length or payload entity size error
-            if is_prompt_too_long_error(response.status_code, response.text):
-                logger.warning(
-                    "Upstream returned error (%d: %s). Retrying with aggressive context compaction...",
-                    response.status_code,
-                    response.text[:300],
-                )
-                if is_client_anthropic and is_target_openai:
-                    retry_req = anthropic_req_to_openai(request_json, aggressive_truncate=True)
-                    retry_req["model"] = upstream_model
-                    if "tools" in request_json:
-                        retry_req["tools"] = normalize_tools(request_json["tools"], is_chat_completions=True)
-                    retry_req["stream"] = False
-                    retry_body = json.dumps(retry_req, separators=(",", ":")).encode("utf-8")
-                else:
-                    retry_req = sanitize_anthropic_req(request_json, aggressive_truncate=True)
-                    retry_req["model"] = upstream_model
-                    if "tools" in retry_req:
-                        retry_req["tools"] = normalize_tools(retry_req["tools"], is_chat_completions=is_target_openai)
-                    retry_body = json.dumps(retry_req, separators=(",", ":")).encode("utf-8")
-
-                logger.info("Sending compacted retry payload (%d bytes)...", len(retry_body))
-                retry_response = await client.request(
+    async with httpx.AsyncClient() as client:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = await client.request(
                     request.method,
                     target,
                     params=query_params,
-                    content=retry_body,
+                    content=curr_body,
                     headers=headers,
                     timeout=600.0,
                 )
-                if retry_response.status_code == 200:
-                    logger.info("Aggressive compaction retry SUCCEEDED with status 200!")
-                    response = retry_response
-                else:
-                    logger.warning("Compaction retry returned status %d: %s", retry_response.status_code, retry_response.text[:300])
 
-    except Exception as e:
-        logger.exception("Proxy request failed with exception")
-        raise HTTPException(status_code=502, detail=str(e))
+                # Check if successful or acceptable response
+                if response.status_code == 200:
+                    break
+
+                # If upstream returned error (500, 502, 503, 504, 413, prompt error), retry with compaction
+                if attempt < max_attempts and is_prompt_too_long_error(response.status_code, response.text):
+                    logger.warning(
+                        "Upstream returned error (%d: %s) on attempt %d/%d. Compacting context & retrying in 1s...",
+                        response.status_code,
+                        response.text[:250],
+                        attempt,
+                        max_attempts,
+                    )
+                    await asyncio.sleep(1.0)
+                    if is_client_anthropic and is_target_openai:
+                        retry_req = anthropic_req_to_openai(request_json, aggressive_truncate=True)
+                        retry_req["model"] = upstream_model
+                        if "tools" in request_json:
+                            retry_req["tools"] = normalize_tools(request_json["tools"], is_chat_completions=True)
+                        retry_req["stream"] = False
+                        curr_body = json.dumps(retry_req, separators=(",", ":")).encode("utf-8")
+                    else:
+                        retry_req = sanitize_anthropic_req(request_json, aggressive_truncate=True)
+                        retry_req["model"] = upstream_model
+                        if "tools" in retry_req:
+                            retry_req["tools"] = normalize_tools(retry_req["tools"], is_chat_completions=is_target_openai)
+                        curr_body = json.dumps(retry_req, separators=(",", ":")).encode("utf-8")
+                    logger.info("Sending compacted retry payload (%d bytes)...", len(curr_body))
+                elif attempt < max_attempts and response.status_code in (500, 502, 503, 504):
+                    logger.warning(
+                        "Upstream returned server error (%d) on attempt %d/%d. Retrying in 1.5s...",
+                        response.status_code,
+                        attempt,
+                        max_attempts,
+                    )
+                    await asyncio.sleep(1.5)
+                else:
+                    break
+
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout) as e:
+                if attempt < max_attempts:
+                    logger.warning(
+                        "Network connection error on attempt %d/%d (%s). Retrying in 2.0s...",
+                        attempt,
+                        max_attempts,
+                        str(e),
+                    )
+                    await asyncio.sleep(2.0)
+                else:
+                    logger.exception("Proxy request failed after %d attempts due to network error", max_attempts)
+                    raise HTTPException(status_code=502, detail=f"Failed to connect to upstream server: {e}")
+            except Exception as e:
+                logger.exception("Proxy request failed with unexpected exception")
+                raise HTTPException(status_code=502, detail=str(e))
 
     if response.status_code != 200:
         logger.error("<-- Upstream error response (%s): %s", response.status_code, response.text[:1000])
