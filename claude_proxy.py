@@ -1040,7 +1040,7 @@ async def proxy(full_path: str, request: Request) -> Response:
                 else:
                     break
 
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout) as e:
+            except (httpx.TransportError, httpx.TimeoutException, httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout) as e:
                 if attempt < max_attempts:
                     logger.warning(
                         "Network connection error on attempt %d/%d (%s). Retrying in 2.0s...",
