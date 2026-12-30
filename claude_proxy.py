@@ -4,11 +4,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import ipaddress
 import json
 import logging
 import os
+import secrets
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -42,7 +45,37 @@ if not logger.handlers:
     fh.setFormatter(formatter)
     logger.addHandler(fh)
 
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+# If set, clients must send this value as their API key.
+PROXY_TOKEN = os.getenv("PROXY_TOKEN", "")
+
+
+def is_local_host(host: Optional[str]) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def check_access(request: Request, call_next):
+    """The proxy spends the owner's API key, so only serve the owner."""
+    # Any website open in a browser can send requests to localhost.
+    if "origin" in request.headers and not is_local_host(urlsplit(request.headers["origin"]).hostname):
+        return JSONResponse({"detail": "Requests from websites are not allowed."}, status_code=403)
+
+    if PROXY_TOKEN:
+        sent = request.headers.get("x-api-key") or request.headers.get("authorization", "").removeprefix("Bearer ")
+        if not secrets.compare_digest(sent.encode(), PROXY_TOKEN.encode()):
+            return JSONResponse({"detail": "Invalid or missing API key."}, status_code=401)
+    elif not is_local_host(request.url.hostname):
+        return JSONResponse({"detail": "Set PROXY_TOKEN to use the proxy under another host name."}, status_code=403)
+
+    return await call_next(request)
+
 
 UPSTREAM_USER_AGENT = os.getenv(
     "OPENCODE_UPSTREAM_USER_AGENT",
@@ -878,9 +911,7 @@ async def proxy(full_path: str, request: Request) -> Response:
         return Response(
             status_code=200,
             headers={
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
-                "Access-Control-Allow-Headers": "*",
+                "Allow": "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
             },
         )
 
@@ -904,6 +935,8 @@ async def proxy(full_path: str, request: Request) -> Response:
             "user-agent",
             "content-type",
             "x-api-key",
+            "authorization",
+            "cookie",
             "x-app",
             "anthropic-beta",
             "anthropic-dangerous-direct-browser-access",
@@ -1084,10 +1117,13 @@ async def proxy(full_path: str, request: Request) -> Response:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Start a lightweight Claude/OpenCode proxy.")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=38765, type=int)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     args = parser.parse_args()
+
+    if not PROXY_TOKEN and not is_local_host(args.host):
+        parser.error("Set the PROXY_TOKEN environment variable to listen on a public address.")
 
     global MODEL_MAP
     MODEL_MAP = load_config(Path(args.config))

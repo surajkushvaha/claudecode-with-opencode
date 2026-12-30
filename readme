@@ -1,5 +1,15 @@
 ﻿this is the proxy to run claude code with opencode api without issue 
 
+setup:
+
+    pip install -r requirements.txt
+    copy config.yml.exammple to config.yml and put in your opencode key
+    python claude_proxy.py
+
+the proxy only listens on this computer. to use it from another one, set the
+PROXY_TOKEN environment variable to a long random value, start it with
+--host 0.0.0.0 and use the same value as ANTHROPIC_API_KEY below.
+
 set this in ~/.claude/settings.json and replace the placeholder below with your own Anthropic API key.
 
 "env": {
